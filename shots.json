@@ -1,0 +1,18 @@
+[
+  {
+    "name": "1-gather-day.jpg",
+    "query": "?shot=gather&seed=7"
+  },
+  {
+    "name": "2-night-wolves.jpg",
+    "query": "?shot=night&seed=7"
+  },
+  {
+    "name": "3-campfire-built.jpg",
+    "query": "?shot=build&seed=7"
+  },
+  {
+    "name": "4-hungry-full-pack.jpg",
+    "query": "?shot=hungry&seed=7"
+  }
+]
