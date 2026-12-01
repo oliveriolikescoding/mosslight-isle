@@ -1,0 +1,2267 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Mosslight Isle — a tiny survival game</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #F7F1DE; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; image-rendering: pixelated; image-rendering: crisp-edges; }
+  /* Read aloud, never shown: the status line screen readers announce. */
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Mosslight Isle: gather wood, stone and berries by day, build a campfire before night, and keep the shadow wolves away"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+
+// ---- config.js ----
+// All tuning numbers and colours live here. The field is a fixed
+// 1280x720 logical space and the renderer scales it to the window, so
+// none of the rules below depend on the screen size. The palette is a
+// calm Japanese/Korean paper palette: warm cream, soft mint grass,
+// coral and indigo night.
+
+const FIELD = { width: 1280, height: 720 };
+
+/** Pixel buffer for the whole scene, upscaled 2x with nearest-neighbour
+ * sampling. 320x180 was weighed first: at that size the HUD numbers
+ * (health 100, inventory counts) smear into unreadable blobs in a
+ * 1280x720 screenshot, so 640x360 keeps 2x2 pixel blocks and a
+ * readable HUD. */
+const PIXEL = { width: 640, height: 360, scale: 0.5 };
+
+/** The simulation's fixed step: 60 updates a second. */
+const STEP = 1 / 60;
+
+/** One full day plus night lasts 120 seconds of play. */
+const DAY_LENGTH = 120;
+
+const PLAYER = {
+  radius: 20,
+  speed: 235,
+  invulnerable: 1.0,
+  gatherRange: 62,
+  gatherCooldown: 0.45,
+};
+
+const COST = {
+  campfireWood: 3,
+  campfireStone: 2,
+  wallWood: 2,
+  berryHunger: 30,
+};
+
+const WOLF = {
+  radius: 15,
+  speed: 132,
+  nightSpeed: 158,
+  damage: 12,
+  attackCooldown: 1.1,
+  fireKeepAway: 150,
+};
+
+const PALETTE = {
+  // Day
+  skyDay: '#BFE8DE',
+  grassDay: '#A9D6A0',
+  grassDarkDay: '#8FC48A',
+  // Night
+  skyNight: '#23264E',
+  grassNight: '#4A5A6E',
+  grassDarkNight: '#3D4C60',
+  // Shared
+  sandDay: '#E8D9A8',
+  sandNight: '#6E6A80',
+  pond: '#7FC4D6',
+  pondNight: '#3A5A8A',
+  trunk: '#8A6B4F',
+  leaf: '#5FA86E',
+  leafLight: '#7CC184',
+  rock: '#9AA3AD',
+  rockDark: '#7C8590',
+  berry: '#E86A7A',
+  berryLeaf: '#4E9A5F',
+  playerCoat: '#F2E6C9',
+  playerHood: '#E86A5A',
+  playerScarf: '#E86A5A',
+  wolf: '#3B3355',
+  wolfEye: '#FFD166',
+  fire: '#FF9F43',
+  fireCore: '#FFD166',
+  wall: '#C9A876',
+  hud: '#FFFDF4',
+  hudBorder: '#E5DCC3',
+  text: '#2E2A26',
+  muted: '#7A736A',
+  hp: '#E86A5A',
+  hpBack: '#F1D9D3',
+  hunger: '#F2A93B',
+  hungerBack: '#F5E6C8',
+  nightOverlay: 'rgba(24, 26, 64, 0.42)',
+};
+
+const FONT = '"Courier New", ui-monospace, Menlo, monospace';
+
+
+// ---- random.js ----
+// A small seeded random number generator (mulberry32): the same seed
+// always grows the same island, which is what makes the screenshot
+// scenes repeatable frame for frame.
+
+function createRandom(seed) {
+  let state = seed | 0;
+  return function random() {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+
+// ---- world.js ----
+// The game's rules and state, with no drawing and no browser in it:
+// the forager, the island's trees / rocks / berry bushes, campfires and
+// walls, hunger and health, the day-night cycle, and the night wolves.
+// step() advances one fixed step and returns what happened as bit
+// flags, so the caller can react without the world knowing about
+// screens or sound. Nothing here allocates after createWorld returns
+// (the pools are reused).
+
+const KIND_TREE = 0;
+const KIND_ROCK = 1;
+const KIND_BUSH = 2;
+
+const EVENT_GATHER = 1;
+const EVENT_BUILD = 2;
+const EVENT_EAT = 4;
+const EVENT_HIT = 8;
+const EVENT_OVER = 16;
+const EVENT_BUILD_FIRE = 32;
+const EVENT_BUILD_WALL = 64;
+const EVENT_NIGHT = 128;
+const EVENT_DAY = 256;
+
+function dist(ax, ay, bx, by) {
+  return Math.hypot(ax - bx, ay - by);
+}
+
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
+/** Wolves on the night of `day`: 3 on night 1, +1 each night, capped at 5. */
+function wolvesTonight(day) {
+  return Math.min(3 + (day - 1), 5);
+}
+
+function isNight(timeOfDay) {
+  // timeOfDay 0..1 across one 120 s day: day 0..0.58, dusk, night 0.62..0.92.
+  return timeOfDay >= 0.62 && timeOfDay < 0.94;
+}
+
+function dayClock(timeOfDay) {
+  // 06:00 at dawn, 24 h mapped across one cycle, for the HUD clock.
+  const hour = (6 + timeOfDay * 24) % 24;
+  const h = Math.floor(hour);
+  const m = Math.floor((hour - h) * 60);
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+function createWorld(random) {
+  const player = { x: 640, y: 380, hp: 100, hunger: 100, invulnerable: 0, facing: 1 };
+  const inventory = { wood: 0, stone: 0, berry: 0 };
+  const built = { campfires: 0, walls: 0 };
+  const resources = [];
+  const structures = [];
+  const wolves = [];
+  const floats = [];
+  const decorations = [];
+
+  for (let i = 0; i < 10; i += 1) {
+    resources.push({ kind: KIND_TREE, x: 0, y: 0, hits: 3, maxHits: 3, regrow: 0, active: true, variant: 0 });
+  }
+  for (let i = 0; i < 7; i += 1) {
+    resources.push({ kind: KIND_ROCK, x: 0, y: 0, hits: 3, maxHits: 3, regrow: 0, active: true, variant: 0 });
+  }
+  for (let i = 0; i < 6; i += 1) {
+    resources.push({ kind: KIND_BUSH, x: 0, y: 0, hits: 3, maxHits: 3, regrow: 0, active: true, variant: 0 });
+  }
+  for (let i = 0; i < 5; i += 1) {
+    wolves.push({ active: false, x: 0, y: 0, cooldown: 0, phase: random() * Math.PI * 2 });
+  }
+  for (let i = 0; i < 12; i += 1) {
+    floats.push({ active: false, x: 0, y: 0, text: '', life: 0 });
+  }
+
+  const state = {
+    player, inventory, built, resources, structures, wolves, floats, decorations,
+    day: 1, timeOfDay: 0.08, elapsed: 0, gathered: 0, score: 0,
+    gatherCooldown: 0, message: '', nightSpawned: false, gameOver: false,
+    // Last event spots, for the renderer's particles / pop effects.
+    lastGather: null, lastBuild: null, lastEat: null,
+  };
+
+  function scatterResources() {
+    // Fixed seeded layout: a pond top-left, trees on the left, rocks on
+    // the right, berry bushes along the south path. Nothing spawns on
+    // the pond.
+    const spots = [
+      [150, 210], [220, 320], [300, 180], [180, 470], [330, 420], [430, 240],
+      [260, 560], [120, 590], [480, 520], [380, 620],
+      [980, 200], [1080, 300], [1010, 430], [1150, 480], [900, 540], [1120, 610], [860, 330],
+      [560, 600], [700, 620], [830, 600], [620, 180], [760, 150], [950, 600],
+    ];
+    for (let i = 0; i < resources.length; i += 1) {
+      const spot = spots[i % spots.length];
+      resources[i].x = spot[0] + (random() - 0.5) * 36;
+      resources[i].y = spot[1] + (random() - 0.5) * 30;
+      resources[i].hits = resources[i].maxHits;
+      resources[i].active = true;
+      resources[i].regrow = 0;
+    }
+    // One of 3 looks per kind, round-robin so every look appears at
+    // least twice: 10 trees -> 4/3/3, 7 rocks -> 3/2/2. Looks only,
+    // the rules never change.
+    const kindSeen = [0, 0, 0];
+    for (const r of resources) {
+      r.variant = kindSeen[r.kind] % 3;
+      kindSeen[r.kind] += 1;
+    }
+  }
+
+  function scatterDecor() {
+    // Pure decoration: flowers, grass tufts, mushrooms, shells,
+    // starfish. A fresh RNG from a fixed seed, so every reset paints
+    // the same island and every screenshot run is repeatable. Never on
+    // the pond, a resource, the spawn point or the bottom button strip;
+    // never interactive, never in the way.
+    const decorRandom = createRandom(20261130);
+    decorations.length = 0;
+    let placed = 0;
+    for (let tries = 0; tries < 400 && placed < 26; tries += 1) {
+      const x = 44 + decorRandom() * 1192;
+      const y = 100 + decorRandom() * 490;
+      if (x < 330 && y < 220) continue; // pond, top-left
+      if (Math.hypot(x - 640, y - 380) < 90) continue; // spawn point
+      let clear = true;
+      for (const r of resources) {
+        if (Math.hypot(x - r.x, y - r.y) < 46) { clear = false; break; }
+      }
+      if (!clear) continue;
+      const roll = decorRandom();
+      const kind = roll < 0.34 ? 'tuft' : roll < 0.58 ? 'flower' : roll < 0.74 ? 'mushroom' : roll < 0.88 ? 'shell' : 'star';
+      decorations.push({ kind, x: Math.round(x), y: Math.round(y), tone: Math.floor(decorRandom() * 3) });
+      placed += 1;
+    }
+  }
+
+  function reset() {
+    player.x = 640;
+    player.y = 380;
+    player.hp = 100;
+    player.hunger = 100;
+    player.invulnerable = 0;
+    player.facing = 1;
+    inventory.wood = 0;
+    inventory.stone = 0;
+    inventory.berry = 0;
+    built.campfires = 0;
+    built.walls = 0;
+    structures.length = 0;
+    for (const wolf of wolves) wolf.active = false;
+    for (const f of floats) f.active = false;
+    state.day = 1;
+    state.timeOfDay = 0.08;
+    state.elapsed = 0;
+    state.gathered = 0;
+    state.score = 0;
+    state.gatherCooldown = 0;
+    state.message = '';
+    state.nightSpawned = false;
+    state.gameOver = false;
+    state.lastGather = null;
+    state.lastBuild = null;
+    state.lastEat = null;
+    scatterResources();
+    scatterDecor();
+  }
+
+  function addFloat(x, y, text) {
+    for (const f of floats) {
+      if (f.active) continue;
+      f.active = true;
+      f.x = x;
+      f.y = y;
+      f.text = text;
+      f.life = 1.1;
+      return;
+    }
+  }
+
+  /** The nearest gatherable resource within reach, or null. */
+  function nearestResource() {
+    let best = null;
+    let bestDist = PLAYER.gatherRange;
+    for (const r of resources) {
+      if (!r.active) continue;
+      const d = dist(player.x, player.y, r.x, r.y);
+      if (d < bestDist) {
+        bestDist = d;
+        best = r;
+      }
+    }
+    return best;
+  }
+
+  function gather() {
+    if (state.gatherCooldown > 0 || state.gameOver) return 0;
+    const target = nearestResource();
+    if (target === null) {
+      state.message = 'Move close to a tree, rock or berry bush, then press E.';
+      return 0;
+    }
+    state.gatherCooldown = PLAYER.gatherCooldown;
+    target.hits -= 1;
+    let gained = '';
+    if (target.kind === KIND_TREE) {
+      inventory.wood += 1;
+      gained = '+1 Wood';
+    } else if (target.kind === KIND_ROCK) {
+      inventory.stone += 1;
+      gained = '+1 Stone';
+    } else {
+      inventory.berry += 1;
+      gained = '+1 Berry';
+    }
+    state.gathered += 1;
+    state.score += 1;
+    state.lastGather = { x: target.x, y: target.y, kind: target.kind };
+    addFloat(target.x, target.y - 26, gained);
+    if (target.hits <= 0) {
+      target.active = false;
+      target.regrow = 28;
+      state.message = 'It is spent for now — it will grow back.';
+    } else {
+      state.message = '';
+    }
+    return EVENT_GATHER;
+  }
+
+  function buildCampfire() {
+    if (state.gameOver) return 0;
+    if (inventory.wood < COST.campfireWood || inventory.stone < COST.campfireStone) {
+      state.message = `Campfire needs ${COST.campfireWood} wood + ${COST.campfireStone} stone.`;
+      return 0;
+    }
+    inventory.wood -= COST.campfireWood;
+    inventory.stone -= COST.campfireStone;
+    const fx = player.x + player.facing * 44;
+    const fy = player.y + 26;
+    structures.push({ kind: 'fire', x: fx, y: fy, born: state.elapsed });
+    built.campfires += 1;
+    state.score += 5;
+    state.lastBuild = { x: fx, y: fy, kind: 'fire' };
+    addFloat(player.x, player.y - 30, 'Campfire built!');
+    state.message = 'Campfire lit — wolves keep their distance from its light.';
+    return EVENT_BUILD | EVENT_BUILD_FIRE;
+  }
+
+  function buildWall() {
+    if (state.gameOver) return 0;
+    if (inventory.wood < COST.wallWood) {
+      state.message = `A wooden wall needs ${COST.wallWood} wood.`;
+      return 0;
+    }
+    inventory.wood -= COST.wallWood;
+    const wx = player.x - player.facing * 44;
+    const wy = player.y + 26;
+    structures.push({ kind: 'wall', x: wx, y: wy, born: state.elapsed });
+    built.walls += 1;
+    state.score += 3;
+    state.lastBuild = { x: wx, y: wy, kind: 'wall' };
+    addFloat(player.x, player.y - 30, 'Wall built!');
+    state.message = 'Wall built — wolves cannot pass it.';
+    return EVENT_BUILD | EVENT_BUILD_WALL;
+  }
+
+  function eatBerry() {
+    if (state.gameOver) return 0;
+    if (inventory.berry <= 0) {
+      state.message = 'No berries — gather some from the pink bushes.';
+      return 0;
+    }
+    if (player.hunger >= 100) {
+      state.message = 'Already full.';
+      return 0;
+    }
+    inventory.berry -= 1;
+    player.hunger = Math.min(100, player.hunger + COST.berryHunger);
+    state.lastEat = { x: player.x, y: player.y };
+    addFloat(player.x, player.y - 30, '+30 Hunger');
+    state.message = '';
+    return EVENT_EAT;
+  }
+
+  function nearestFire(x, y) {
+    let best = Infinity;
+    for (const s of structures) {
+      if (s.kind !== 'fire') continue;
+      best = Math.min(best, dist(x, y, s.x, s.y));
+    }
+    return best;
+  }
+
+  /**
+   * One fixed step. `input` is { dx, dy, gather, buildFire, buildWall, eat }
+   * with one-shot flags already edge-detected by the caller.
+   */
+  function step(dt, input) {
+    let events = 0;
+    if (state.gameOver) return events;
+    state.elapsed += dt;
+
+    // Day / night.
+    const before = state.timeOfDay;
+    state.timeOfDay += dt / DAY_LENGTH;
+    if (state.timeOfDay >= 1) {
+      state.timeOfDay -= 1;
+      state.day += 1;
+      state.nightSpawned = false;
+      state.score += 10;
+      const tonight = wolvesTonight(state.day);
+      state.message = tonight > 3
+        ? `Day ${state.day} — you survived the night. Tonight ${tonight} wolves are coming — be careful!`
+        : `Day ${state.day} — you survived the night.`;
+      events |= EVENT_DAY;
+    }
+    if (isNight(state.timeOfDay) && !state.nightSpawned) {
+      state.nightSpawned = true;
+      const count = wolvesTonight(state.day);
+      // Fixed spawn slots: both edges, and one near the forager. Night 1
+      // uses the first 3, later nights fill the rest, capped at 5.
+      const slots = [[60, 140], [1220, 320], null, [60, 520], [1220, 560]];
+      let spawned = 0;
+      for (const wolf of wolves) {
+        if (spawned >= count) break;
+        wolf.active = true;
+        wolf.cooldown = 0;
+        if (spawned === 2) {
+          wolf.x = clamp(player.x + 260, 40, 1240);
+          wolf.y = 120;
+        } else {
+          wolf.x = slots[spawned][0];
+          wolf.y = slots[spawned][1];
+        }
+        spawned += 1;
+      }
+      state.message = 'Night falls — shadow wolves are coming. Stay near your fire!';
+      events |= EVENT_NIGHT;
+    }
+    if (!isNight(state.timeOfDay) && before >= 0.94) {
+      for (const wolf of wolves) wolf.active = false;
+    }
+
+    // Movement.
+    const len = Math.hypot(input.dx, input.dy) || 1;
+    const moving = input.dx || input.dy ? 1 : 0;
+    player.x = clamp(player.x + (input.dx / len) * PLAYER.speed * dt * moving, 36, 1244);
+    player.y = clamp(player.y + (input.dy / len) * PLAYER.speed * dt * moving, 108, 684);
+    if (input.dx !== 0) player.facing = input.dx > 0 ? 1 : -1;
+    if (player.invulnerable > 0) player.invulnerable = Math.max(0, player.invulnerable - dt);
+    if (state.gatherCooldown > 0) state.gatherCooldown -= dt;
+
+    if (input.gather) events |= gather();
+    if (input.buildFire) events |= buildCampfire();
+    if (input.buildWall) events |= buildWall();
+    if (input.eat) events |= eatBerry();
+
+    // Hunger drains; starving drains health.
+    player.hunger = Math.max(0, player.hunger - (100 / 180) * dt);
+    if (player.hunger <= 0) {
+      player.hp -= 2.5 * dt;
+      if (player.hp <= 0) {
+        player.hp = 0;
+        state.gameOver = true;
+        return events | EVENT_OVER;
+      }
+    }
+
+    // Regrowth.
+    for (const r of resources) {
+      if (r.active) continue;
+      r.regrow -= dt;
+      if (r.regrow <= 0) {
+        r.active = true;
+        r.hits = r.maxHits;
+      }
+    }
+
+    // Wolves chase the player, but keep away from campfire light.
+    for (const wolf of wolves) {
+      if (!wolf.active) continue;
+      if (wolf.cooldown > 0) wolf.cooldown -= dt;
+      const fireDist = nearestFire(wolf.x, wolf.y);
+      let tx = player.x;
+      let ty = player.y;
+      if (fireDist < WOLF.fireKeepAway) {
+        // Back away from the fire instead of closing in.
+        tx = wolf.x + (wolf.x - player.x);
+        ty = wolf.y + (wolf.y - player.y);
+      }
+      const wd = Math.hypot(tx - wolf.x, ty - wolf.y) || 1;
+      const speed = isNight(state.timeOfDay) ? WOLF.nightSpeed : WOLF.speed;
+      wolf.x += ((tx - wolf.x) / wd) * speed * dt;
+      wolf.y += ((ty - wolf.y) / wd) * speed * dt;
+      wolf.x = clamp(wolf.x, 30, 1250);
+      wolf.y = clamp(wolf.y, 110, 690);
+      // Walls block wolves (not the player, who climbs the low fence):
+      // each wall is a solid post, so a wolf pressed against one is
+      // pushed back out along the normal. The tangential part of its
+      // motion survives, so wolves slide along a wall instead of passing
+      // through it — and a closed ring keeps wolves out, or in.
+      for (const s of structures) {
+        if (s.kind !== 'wall') continue;
+        const wdx = wolf.x - s.x;
+        const wdy = wolf.y - s.y;
+        const minD = 34;
+        const wd2 = wdx * wdx + wdy * wdy;
+        if (wd2 < minD * minD) {
+          if (wd2 > 0.0001) {
+            const wdist = Math.sqrt(wd2);
+            wolf.x = s.x + (wdx / wdist) * minD;
+            wolf.y = s.y + (wdy / wdist) * minD;
+          } else {
+            wolf.x = s.x + minD;
+          }
+        }
+      }
+      // Bite range is measured after the wall push-out, so a wolf held
+      // off by a fence can never bite through it.
+      const biteD = dist(wolf.x, wolf.y, player.x, player.y);
+      if (biteD < 30 && wolf.cooldown <= 0 && player.invulnerable === 0) {
+        wolf.cooldown = WOLF.attackCooldown;
+        player.hp -= WOLF.damage;
+        player.invulnerable = PLAYER.invulnerable;
+        addFloat(player.x, player.y - 30, `-${WOLF.damage} HP`);
+        events |= EVENT_HIT;
+        if (player.hp <= 0) {
+          player.hp = 0;
+          state.gameOver = true;
+          return events | EVENT_OVER;
+        }
+      }
+    }
+
+    for (const f of floats) {
+      if (!f.active) continue;
+      f.life -= dt;
+      f.y -= 22 * dt;
+      if (f.life <= 0) f.active = false;
+    }
+    return events;
+  }
+
+  reset();
+  return { state, reset, step, gather, buildCampfire, buildWall, eatBerry, nearestResource };
+}
+
+
+// ---- input.js ----
+// Keyboard and mouse input only: movement keys, one-shot action keys,
+// and clicks on the canvas buttons the renderer draws. No game rules
+// live here — this module just reports what the player pressed.
+
+const ACTION_CONFIRM = 1;
+const ACTION_PAUSE = 2;
+const ACTION_MUTE = 4;
+const ACTION_MUSIC = 8;
+
+const MOVE_KEYS = {
+  KeyW: 'up', ArrowUp: 'up',
+  KeyS: 'down', ArrowDown: 'down',
+  KeyA: 'left', ArrowLeft: 'left',
+  KeyD: 'right', ArrowRight: 'right',
+};
+const CONFIRM_KEYS = new Set(['Space', 'Enter']);
+const PAUSE_KEYS = new Set(['KeyP', 'Escape']);
+// One-shot game keys: gather / build fire / build wall / eat berry.
+const GAME_KEYS = { KeyE: 'gather', KeyB: 'buildFire', KeyN: 'buildWall', KeyQ: 'eat' };
+
+function createInput(target) {
+  const held = { up: false, down: false, left: false, right: false };
+  const pressed = { gather: false, buildFire: false, buildWall: false, eat: false };
+  let actions = 0;
+  let click = null;
+
+  window.addEventListener('keydown', (event) => {
+    const dir = MOVE_KEYS[event.code];
+    if (dir) {
+      held[dir] = true;
+    } else if (CONFIRM_KEYS.has(event.code)) {
+      if (!event.repeat) actions |= ACTION_CONFIRM;
+    } else if (PAUSE_KEYS.has(event.code)) {
+      if (!event.repeat) actions |= ACTION_PAUSE;
+    } else if (GAME_KEYS[event.code]) {
+      if (!event.repeat) pressed[GAME_KEYS[event.code]] = true;
+    } else if (event.code === 'KeyM') {
+      if (!event.repeat) actions |= ACTION_MUTE;
+    } else if (event.code === 'KeyG') {
+      if (!event.repeat) actions |= ACTION_MUSIC;
+    } else {
+      return;
+    }
+    event.preventDefault();
+  });
+  window.addEventListener('keyup', (event) => {
+    const dir = MOVE_KEYS[event.code];
+    if (dir) held[dir] = false;
+  });
+  window.addEventListener('blur', () => {
+    held.up = false;
+    held.down = false;
+    held.left = false;
+    held.right = false;
+  });
+
+  target.addEventListener('pointerdown', (event) => {
+    const rect = target.getBoundingClientRect();
+    click = {
+      x: ((event.clientX - rect.left) / rect.width) * 1280,
+      y: ((event.clientY - rect.top) / rect.height) * 720,
+    };
+    actions |= ACTION_CONFIRM;
+  });
+
+  return {
+    /** -1 / 0 / 1 on each axis. */
+    direction() {
+      return {
+        dx: (held.right ? 1 : 0) - (held.left ? 1 : 0),
+        dy: (held.down ? 1 : 0) - (held.up ? 1 : 0),
+      };
+    },
+    /** One-shot presses since the last call, as flags. */
+    takeActions() {
+      const taken = actions;
+      actions = 0;
+      return taken;
+    },
+    /** One-shot gather / build / eat presses since the last call. */
+    takeGameActions() {
+      const taken = { ...pressed };
+      pressed.gather = false;
+      pressed.buildFire = false;
+      pressed.buildWall = false;
+      pressed.eat = false;
+      return taken;
+    },
+    /** The last canvas click in logical 1280x720 coordinates, or null. */
+    takeClick() {
+      const taken = click;
+      click = null;
+      return taken;
+    },
+  };
+}
+
+
+// ---- sfx.js ----
+// Pixel sound effects, synthesized with the Web Audio API only: no
+// audio files, no network, works offline. Square / triangle waves for
+// the 8-bit feel, one short noise burst for the wolf bite.
+//
+// The AudioContext is created only after the player's first gesture
+// (unlock), so the browser's autoplay rules never throw. Before that,
+// every play call is a silent no-op. Mute state survives reloads
+// through localStorage where it exists; a missing or blocked storage
+// is ignored.
+
+function createSfx() {
+  let ctx = null;
+  let master = null;
+  let muted = false;
+  /** Last effect played, for the debug hook (name + audio time). */
+  let lastPlayed = null;
+
+  function note(name) {
+    lastPlayed = { name, at: ctx ? ctx.currentTime : 0 };
+  }
+
+  try {
+    muted = window.localStorage.getItem('mosslight-muted') === '1';
+  } catch (err) { /* storage unavailable (file://, private mode): stay unmuted */ }
+
+  function ensure() {
+    if (ctx) return ctx;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      ctx = new AC();
+      master = ctx.createGain();
+      master.gain.value = muted ? 0 : 0.5;
+      master.connect(ctx.destination);
+    } catch (err) {
+      ctx = null;
+    }
+    return ctx;
+  }
+
+  function unlock() {
+    const c = ensure();
+    if (c && c.state === 'suspended') c.resume().catch(() => {});
+  }
+
+  function tone(freq, dur, type, vol, delay, slide) {
+    if (muted || !ctx || !master) return;
+    try {
+      const t = ctx.currentTime + (delay || 0);
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = type || 'square';
+      osc.frequency.setValueAtTime(freq, t);
+      if (slide) osc.frequency.exponentialRampToValueAtTime(Math.max(1, slide), t + dur);
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.exponentialRampToValueAtTime(vol || 0.2, t + 0.005);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      osc.connect(gain);
+      gain.connect(master);
+      osc.start(t);
+      osc.stop(t + dur + 0.02);
+    } catch (err) { /* a failed blip must never break the game loop */ }
+  }
+
+  function noise(dur, vol, delay, cutoff) {
+    if (muted || !ctx || !master) return;
+    try {
+      const t = ctx.currentTime + (delay || 0);
+      const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i += 1) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = cutoff || 800;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(vol || 0.25, t);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(master);
+      src.start(t);
+    } catch (err) { /* see tone() */ }
+  }
+
+  return {
+    unlock,
+    isMuted() { return muted; },
+    /** Debug hook: last effect played and the context state. */
+    debug() { return { muted, last: lastPlayed, ctxState: ctx ? ctx.state : 'none' }; },
+    toggleMute() {
+      muted = !muted;
+      try { window.localStorage.setItem('mosslight-muted', muted ? '1' : '0'); } catch (err) {}
+      if (master) master.gain.value = muted ? 0 : 0.5;
+      return muted;
+    },
+    /** Two-note start jingle. */
+    start() { note('start'); tone(523, 0.08, 'square', 0.18); tone(784, 0.12, 'square', 0.18, 0.08); },
+    /** Chop wood: low woody knock — lowpass noise body + a low square
+     * thud sliding down. Nothing like the stone clink or berry pop. */
+    chopWood() {
+      note('chop');
+      noise(0.09, 0.28, 0, 320);
+      tone(150, 0.1, 'square', 0.22, 0, 70);
+    },
+    /** Chip stone: bright metallic clink — two high triangle partials,
+     * fast decay. The highest, shortest gather sound. */
+    chipStone() {
+      note('chip');
+      tone(1568, 0.07, 'triangle', 0.22);
+      tone(2349, 0.05, 'triangle', 0.12, 0.03);
+    },
+    /** Pick a berry: soft rising sine pop, like a berry going "bop". */
+    pickBerry() {
+      note('pick');
+      tone(880, 0.09, 'sine', 0.22, 0, 1320);
+    },
+    /** Campfire: three rising square notes. */
+    buildFire() {
+      note('buildFire');
+      tone(392, 0.09, 'square', 0.2);
+      tone(523, 0.09, 'square', 0.2, 0.09);
+      tone(659, 0.14, 'square', 0.2, 0.18);
+    },
+    /** Wall: two woody knocks. */
+    buildWall() {
+      note('buildWall');
+      tone(330, 0.08, 'square', 0.2);
+      tone(440, 0.1, 'square', 0.2, 0.08);
+    },
+    /** Eat a berry: two rising triangle notes. */
+    eat() {
+      note('eat');
+      tone(660, 0.08, 'triangle', 0.22);
+      tone(990, 0.12, 'triangle', 0.22, 0.08);
+    },
+    /** Wolf bite + hurt, one event, two layers so they stay separable:
+     * a bright teeth snap, then the hurt itself — a low thud sliding
+     * down under a growl-ish sawtooth. It fires together with the
+     * screen shake and the red flash, and sounds nothing like the
+     * gather / build / eat effects. */
+    hit() {
+      note('hit');
+      noise(0.06, 0.22, 0, 1800);
+      tone(100, 0.22, 'sine', 0.3, 0, 45);
+      tone(90, 0.2, 'sawtooth', 0.18, 0.02, 50);
+    },
+    /** Night falls: three descending triangle notes. */
+    night() {
+      note('night');
+      tone(392, 0.15, 'triangle', 0.2);
+      tone(311, 0.15, 'triangle', 0.2, 0.15);
+      tone(233, 0.25, 'triangle', 0.2, 0.3);
+    },
+    /** Dawn — the survived-the-night victory jingle: four rising
+     * triangle notes, lower and longer than the eat pop, so the +10
+     * moment sounds like a small fanfare. */
+    day() {
+      note('day');
+      tone(262, 0.1, 'triangle', 0.2);
+      tone(330, 0.1, 'triangle', 0.2, 0.1);
+      tone(392, 0.12, 'triangle', 0.2, 0.2);
+      tone(523, 0.18, 'triangle', 0.2, 0.3);
+    },
+    /** Game over: four descending square notes, the victory in reverse. */
+    over() {
+      note('over');
+      tone(392, 0.15, 'square', 0.2);
+      tone(330, 0.15, 'square', 0.2, 0.15);
+      tone(262, 0.2, 'square', 0.2, 0.3);
+      tone(196, 0.35, 'square', 0.2, 0.45);
+    },
+  };
+}
+
+
+// ---- bgm.js ----
+// Pixel BGM, synthesized with the Web Audio API only: no audio files,
+// no network, works offline. A small chiptune loop — square-wave lead,
+// triangle bass, light noise hat — 8 bars of 16th notes, quiet enough
+// to sit under the sound effects (lead ~0.05, bass ~0.055, hat ~0.012).
+//
+// Two versions of the same loop: day is C major at 126 BPM, bright and
+// busy; night is A minor at 92 BPM, sparser and lower. Switching modes
+// waits for the next bar line, so the tune never cuts off mid-bar.
+// Pause ducks the bus instead of stopping the scheduler, so resuming
+// is seamless. Music state survives reloads through localStorage where
+// it exists; a missing or blocked storage is ignored.
+//
+// The AudioContext is created only after the player's first gesture
+// (unlock), so the browser's autoplay rules never throw. Before that,
+// every call is a silent no-op.
+
+const NOTE = (midi) => 440 * Math.pow(2, (midi - 69) / 12);
+
+// Lead melodies: 8 bars x 16 sixteenth-note steps, 0 = rest.
+// Day: C major, cheerful. Night: A minor, sparse.
+const DAY_LEAD = [
+  72, 0, 76, 0, 79, 0, 76, 0, 81, 0, 79, 0, 76, 0, 72, 0,
+  74, 0, 76, 0, 77, 0, 76, 0, 74, 0, 72, 0, 74, 0, 0, 0,
+  76, 0, 79, 0, 81, 0, 79, 0, 76, 0, 74, 0, 76, 0, 0, 0,
+  72, 0, 76, 0, 79, 0, 84, 0, 79, 0, 76, 0, 72, 0, 0, 0,
+  81, 0, 79, 0, 81, 0, 84, 0, 81, 0, 79, 0, 76, 0, 74, 0,
+  76, 0, 74, 0, 76, 0, 79, 0, 76, 0, 74, 0, 72, 0, 0, 0,
+  74, 0, 77, 0, 81, 0, 77, 0, 79, 0, 76, 0, 74, 0, 72, 0,
+  72, 0, 0, 0, 76, 0, 0, 0, 79, 0, 0, 0, 84, 0, 0, 0,
+];
+const NIGHT_LEAD = [
+  69, 0, 0, 0, 72, 0, 0, 0, 76, 0, 0, 0, 74, 0, 0, 0,
+  72, 0, 0, 0, 69, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  65, 0, 0, 0, 69, 0, 0, 0, 72, 0, 0, 0, 69, 0, 0, 0,
+  67, 0, 0, 0, 71, 0, 0, 0, 69, 0, 0, 0, 0, 0, 0, 0,
+  69, 0, 0, 0, 72, 0, 0, 0, 76, 0, 0, 0, 76, 0, 0, 0,
+  74, 0, 0, 0, 72, 0, 0, 0, 69, 0, 0, 0, 0, 0, 0, 0,
+  65, 0, 0, 0, 67, 0, 0, 0, 69, 0, 0, 0, 72, 0, 0, 0,
+  69, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+// Bass roots, one per bar. The bass plays root notes on the quarter
+// notes (day) or half notes (night), with the fifth on the third beat.
+const DAY_BASS = [48, 43, 45, 41, 48, 43, 41, 48];
+const NIGHT_BASS = [45, 45, 41, 43, 45, 41, 48, 43];
+
+const PATTERNS = {
+  day: { bpm: 126, lead: DAY_LEAD, bassRoots: DAY_BASS, bassSteps: [0, 4, 8, 12], hatEvery: 4, hatOffset: 2 },
+  night: { bpm: 92, lead: NIGHT_LEAD, bassRoots: NIGHT_BASS, bassSteps: [0, 8], hatEvery: 8, hatOffset: 4 },
+};
+
+function createBgm() {
+  let ctx = null;
+  let bus = null;
+  let noiseBuf = null;
+  let timer = null;
+  let musicOn = true;
+  let paused = false;
+  let mode = 'day';
+  let pendingMode = null;
+  let step = 0;
+  let nextTime = 0;
+  let scheduled = 0;
+  try {
+    musicOn = window.localStorage.getItem('mosslight-music') !== '0';
+  } catch (err) { /* storage unavailable: music stays on */ }
+
+  function ensure() {
+    if (ctx) return ctx;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      ctx = new AC();
+      bus = ctx.createGain();
+      bus.gain.value = musicOn && !paused ? 0.5 : 0;
+      bus.connect(ctx.destination);
+      const len = Math.floor(ctx.sampleRate * 0.05);
+      noiseBuf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = noiseBuf.getChannelData(0);
+      for (let i = 0; i < len; i += 1) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    } catch (err) {
+      ctx = null;
+    }
+    return ctx;
+  }
+
+  function unlock() {
+    const c = ensure();
+    if (c && c.state === 'suspended') c.resume().catch(() => {});
+  }
+
+  function applyBusLevel() {
+    if (!ctx || !bus) return;
+    const target = !musicOn ? 0 : paused ? 0.06 : 0.5;
+    try {
+      bus.gain.setTargetAtTime(target, ctx.currentTime, 0.15);
+    } catch (err) { /* a failed ramp must never break the game loop */ }
+  }
+
+  function tone(freq, at, dur, type, vol) {
+    if (!ctx || !bus) return;
+    try {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, at);
+      gain.gain.setValueAtTime(0.0001, at);
+      gain.gain.exponentialRampToValueAtTime(vol, at + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+      osc.connect(gain);
+      gain.connect(bus);
+      osc.start(at);
+      osc.stop(at + dur + 0.02);
+      scheduled += 1;
+    } catch (err) { /* see tone() in sfx.js */ }
+  }
+
+  function hat(at) {
+    if (!ctx || !bus || !noiseBuf) return;
+    try {
+      const src = ctx.createBufferSource();
+      src.buffer = noiseBuf;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'highpass';
+      filter.frequency.value = 6000;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.012, at);
+      gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.04);
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(bus);
+      src.start(at);
+      scheduled += 1;
+    } catch (err) { /* see tone() */ }
+  }
+
+  function playStep(s, at, stepDur) {
+    if (!musicOn) return;
+    const pat = PATTERNS[mode];
+    const lead = pat.lead[s];
+    if (lead) tone(NOTE(lead), at, stepDur * 0.95, 'square', 0.05);
+    if (pat.bassSteps.includes(s % 16)) {
+      const bar = Math.floor(s / 16);
+      const root = pat.bassRoots[bar];
+      const fifth = s % 16 === 8;
+      tone(NOTE(fifth ? root + 7 : root), at, stepDur * 3.2, 'triangle', 0.055);
+    }
+    if (s % pat.hatEvery === pat.hatOffset) hat(at);
+  }
+
+  function schedule() {
+    if (!ctx) return;
+    try {
+      while (nextTime < ctx.currentTime + 0.18) {
+        // Mode changes wait for the next bar line, never mid-bar.
+        if (step % 16 === 0 && pendingMode) {
+          mode = pendingMode;
+          pendingMode = null;
+        }
+        const stepDur = 60 / PATTERNS[mode].bpm / 4;
+        playStep(step, nextTime, stepDur);
+        nextTime += stepDur;
+        step = (step + 1) % 128;
+      }
+    } catch (err) { /* a failed tick must never break the game loop */ }
+  }
+
+  return {
+    unlock,
+    /** Start the loop (after the first gesture). Safe to call twice. */
+    start() {
+      const c = ensure();
+      if (!c || timer) return;
+      unlock();
+      step = 0;
+      nextTime = c.currentTime + 0.1;
+      timer = setInterval(schedule, 40);
+    },
+    isMusicOn() { return musicOn; },
+    toggleMusic() {
+      musicOn = !musicOn;
+      try { window.localStorage.setItem('mosslight-music', musicOn ? '1' : '0'); } catch (err) {}
+      applyBusLevel();
+      return musicOn;
+    },
+    /** 'day' or 'night'; the switch lands on the next bar line. */
+    setMode(m) {
+      if (m !== 'day' && m !== 'night') return;
+      if (m === mode) { pendingMode = null; return; }
+      pendingMode = m;
+    },
+    getMode() { return mode; },
+    /** Pause ducks the music to a whisper; resume brings it back. */
+    setPaused(p) {
+      paused = !!p;
+      applyBusLevel();
+    },
+    /** Read-only debug state for the test harness. */
+    debug() {
+      return {
+        running: timer !== null,
+        ctxState: ctx ? ctx.state : 'none',
+        mode,
+        pendingMode,
+        step,
+        scheduled,
+        musicOn,
+        paused,
+      };
+    },
+  };
+}
+
+
+// ---- render.js ----
+// Pixel drawing only: the world's state and the current screen in,
+// pixels out. Everything is painted onto a 640x360 offscreen canvas
+// (the 1280x720 field at half scale) and then upscaled with
+// nearest-neighbour sampling, so every sprite and bar lands on chunky
+// pixel blocks. All sprites are built from plain fillRect blocks — no
+// arcs, ellipses or gradients. Text is the exception: it is collected
+// during the frame and replayed last, straight onto the display canvas
+// at full resolution (see text()). Rasterising text into the half-res
+// buffer made every glyph a 6 px smudge blown up 3x, which is why the
+// 1920x1080 desktop view looked blurry while the blocks stayed crisp.
+// Palette stays the calm Japanese/Korean paper palette, with flatter,
+// higher-contrast blocks. Juice lives here too: particles, screen
+// shake, hit flash, day/night crossfade, walk bounce and a 3-frame
+// pixel flame.
+
+const SCREEN_TITLE = 'title';
+const SCREEN_PLAY = 'play';
+const SCREEN_PAUSED = 'paused';
+const SCREEN_OVER = 'over';
+
+/** Canvas buttons in logical 1280x720 coordinates (also used for clicks). */
+const BUTTONS = {
+  fire: { x: 440, y: 664, w: 150, h: 40, label: 'B · Campfire' },
+  wall: { x: 600, y: 664, w: 130, h: 40, label: 'N · Wall' },
+  eat: { x: 740, y: 664, w: 140, h: 40, label: 'Q · Eat berry' },
+};
+
+/** Mute toggle, top-right of the HUD. Click it or press M. */
+const MUTE_BUTTON = { x: 1214, y: 9, w: 60, h: 38 };
+/** Music toggle, left of the mute toggle. Click it or press G. */
+const MUSIC_BUTTON = { x: 1148, y: 9, w: 62, h: 38 };
+
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+
+function hexToRgb(hex) {
+  return [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)];
+}
+
+function mix(hexA, hexB, t) {
+  const a = hexToRgb(hexA);
+  const b = hexToRgb(hexB);
+  return `rgb(${Math.round(lerp(a[0], b[0], t))}, ${Math.round(lerp(a[1], b[1], t))}, ${Math.round(lerp(a[2], b[2], t))})`;
+}
+
+/** 0 in full daylight, 1 in deep night, from the time of day. */
+function nightFactor(timeOfDay) {
+  if (timeOfDay < 0.55) return 0;
+  if (timeOfDay < 0.66) return (timeOfDay - 0.55) / 0.11;
+  if (timeOfDay < 0.90) return 1;
+  if (timeOfDay < 0.98) return 1 - (timeOfDay - 0.90) / 0.08;
+  return 0;
+}
+
+/** Three pixel-flame frames: [dx, dy, w, h, color] per block. */
+const FLAMES = [
+  [[-8, -26, 16, 26, '#FF9F43'], [-5, -20, 10, 20, '#FFB347'], [-3, -12, 6, 12, '#FFD166']],
+  [[-7, -30, 14, 30, '#FF9F43'], [-4, -22, 8, 22, '#FFB347'], [-2, -14, 4, 14, '#FFD166']],
+  [[-9, -22, 18, 22, '#FF9F43'], [-5, -16, 10, 16, '#FFB347'], [-3, -10, 6, 10, '#FFD166']],
+];
+
+function createRenderer(canvas) {
+  const ctx = canvas.getContext('2d');
+  const off = document.createElement('canvas');
+  off.width = PIXEL.width;
+  off.height = PIXEL.height;
+  const px = off.getContext('2d');
+  const view = { scale: 1, x: 0, y: 0 };
+  let muted = false;
+  let musicOn = true;
+  /** Labels collected during the frame, replayed last at full resolution. */
+  const labels = [];
+  let lastScore = 0;
+
+  // Juice state (render-only: never touches the simulation).
+  const particles = [];
+  for (let i = 0; i < 64; i += 1) {
+    particles.push({ active: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, max: 1, color: '#FFFFFF', size: 5, grav: 0 });
+  }
+  let smoothNight = 0;
+  let lastNow = 0;
+  let shakeUntil = 0;
+  let flashUntil = 0;
+  let flashColor = '#E86A5A';
+  let lastHitAt = -1000;
+  let prevX = 0;
+  let prevY = 0;
+  let walkPhase = 0;
+  let scorePopUntil = 0;
+  // Heart flash: the heart that just lost health flashes white briefly.
+  let lastHp = 100;
+  let heartFlashUntil = 0;
+  let heartFlashIdx = -1;
+
+  function resize() {
+    const ratio = window.devicePixelRatio || 1;
+    const width = Math.round(window.innerWidth * ratio);
+    const height = Math.round(window.innerHeight * ratio);
+    canvas.width = width;
+    canvas.height = height;
+    // Setting canvas.width resets the context: smoothing must be off
+    // again here (draw() also sets it every frame, belt and braces).
+    ctx.imageSmoothingEnabled = false;
+    view.scale = Math.min(width / PIXEL.width, height / PIXEL.height);
+    view.x = (width - PIXEL.width * view.scale) / 2;
+    view.y = (height - PIXEL.height * view.scale) / 2;
+  }
+
+  /** One pixel block, in logical 1280x720 coordinates. */
+  function R(x, y, w, h, color) {
+    px.fillStyle = color;
+    px.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+  }
+
+  // Text is collected, not painted: every label is replayed at the end
+  // of draw() straight onto the display canvas at full resolution (see
+  // the replay block there). The old way rasterised text into the
+  // 640x360 half-res buffer — a 12 px label became a 6 px smudge — and
+  // then magnified it 2-3x, which is why the 1920x1080 desktop view
+  // looked blurry while the chunky world blocks stayed crisp. The world
+  // keeps its pixel look; only the letters get full resolution. px.font
+  // is still set directly where a width is measured (message pill, help
+  // bar), never for drawing.
+  function text(value, x, y, size, color, align, weight, alpha) {
+    labels.push({
+      value, x, y, size, color,
+      align: align || 'left', weight: weight || '',
+      alpha: alpha === undefined ? 1 : alpha,
+    });
+  }
+
+  /** Chunky bordered bar: dark border, back, then the fill. */
+  function drawBar(x, y, w, h, fraction, fill, back) {
+    R(x - 2, y - 2, w + 4, h + 4, '#2E2A26');
+    R(x, y, w, h, back);
+    if (fraction > 0) R(x, y, Math.max(4, w * fraction), h, fill);
+  }
+
+  /** Stepped pixel circle: rows of blocks, no arcs, edges stay chunky. */
+  function pixelCircle(cx, cy, radius, color) {
+    for (let dy = -radius; dy < radius; dy += 4) {
+      const half = Math.floor(Math.sqrt(radius * radius - dy * dy) / 2) * 2;
+      if (half <= 0) continue;
+      R(cx - half, cy + dy, half * 2, 4, color);
+    }
+  }
+
+  function drawTree(r, night) {
+    // Deeper, more saturated greens than the decoration tufts (which use
+    // the same old leaf colours with no outline — that was why a tree
+    // read as background). Every leaf block is painted once in dark
+    // outline colour, offset down-right, then in leaf colour.
+    const leaf = night > 0.5 ? '#2E7A44' : '#2E8A44';
+    const leafLight = night > 0.5 ? '#4E8A5C' : '#79C98A';
+    // Ground shadow: interactables sit ON the grass, decor does not.
+    R(r.x - 18, r.y + 20, 36, 5, 'rgba(46,42,38,0.22)');
+    function leafBlock(x, y, w, h, color) {
+      R(x + 2, y + 2, w, h, '#1F4D2B');
+      R(x, y, w, h, color);
+    }
+    const v = r.variant || 0;
+    R(r.x - 5, r.y - 6, 10, 26, '#2E2A26');
+    if (v === 0) {
+      // Tall and slim.
+      R(r.x - 3, r.y - 6, 6, 26, PALETTE.trunk);
+      leafBlock(r.x - 10, r.y - 50, 20, 10, leafLight);
+      leafBlock(r.x - 14, r.y - 40, 28, 12, leaf);
+      leafBlock(r.x - 10, r.y - 28, 20, 10, leafLight);
+    } else if (v === 1) {
+      // Short and fat.
+      R(r.x - 4, r.y - 6, 8, 26, PALETTE.trunk);
+      leafBlock(r.x - 12, r.y - 46, 24, 10, leafLight);
+      leafBlock(r.x - 20, r.y - 36, 40, 12, leaf);
+      leafBlock(r.x - 16, r.y - 24, 32, 10, leafLight);
+      leafBlock(r.x - 16, r.y - 36, 8, 6, leaf);
+    } else {
+      // Double crown.
+      R(r.x - 4, r.y - 6, 8, 26, PALETTE.trunk);
+      leafBlock(r.x - 22, r.y - 42, 20, 14, leaf);
+      leafBlock(r.x + 2, r.y - 46, 20, 14, leafLight);
+      leafBlock(r.x - 12, r.y - 32, 24, 10, leaf);
+    }
+    if (r.hits < r.maxHits) text(`${r.hits}/${r.maxHits}`, r.x, r.y + 36, 14, '#FFFFFF', 'center', '700');
+  }
+
+  function drawRock(r) {
+    const v = r.variant || 0;
+    R(r.x - 20, r.y + 12, 40, 5, 'rgba(46,42,38,0.22)');
+    function rockBlock(x, y, w, h, color) {
+      R(x + 2, y + 2, w, h, '#4A4F57');
+      R(x, y, w, h, color);
+    }
+    if (v === 0) {
+      // Flat.
+      rockBlock(r.x - 18, r.y - 2, 36, 12, PALETTE.rockDark);
+      rockBlock(r.x - 14, r.y - 10, 28, 10, PALETTE.rock);
+      R(r.x - 10, r.y - 8, 10, 3, '#E8EDF2');
+    } else if (v === 1) {
+      // Spiky.
+      rockBlock(r.x - 16, r.y - 2, 32, 12, PALETTE.rockDark);
+      rockBlock(r.x - 10, r.y - 18, 20, 18, PALETTE.rock);
+      rockBlock(r.x - 4, r.y - 24, 8, 8, PALETTE.rock);
+      R(r.x - 8, r.y - 14, 6, 3, '#E8EDF2');
+    } else {
+      // Double stack.
+      rockBlock(r.x - 20, r.y - 2, 40, 12, PALETTE.rockDark);
+      rockBlock(r.x - 16, r.y - 12, 24, 12, PALETTE.rock);
+      rockBlock(r.x + 2, r.y - 20, 16, 10, PALETTE.rockDark);
+      R(r.x - 12, r.y - 10, 8, 3, '#E8EDF2');
+    }
+    if (r.hits < r.maxHits) text(`${r.hits}/${r.maxHits}`, r.x, r.y + 30, 14, '#FFFFFF', 'center', '700');
+  }
+
+  /** A spent resource: greyed, shrunken, clearly not gatherable for now.
+   * It comes back when it regrows. Drawn instead of the live sprite. */
+  function drawSpent(r) {
+    R(r.x - 14, r.y + 12, 28, 4, 'rgba(46,42,38,0.18)');
+    if (r.kind === KIND_TREE) {
+      R(r.x - 5, r.y - 6, 10, 14, '#8A7A66');
+      R(r.x - 3, r.y - 10, 6, 4, '#7A8A7A');
+      R(r.x - 8, r.y - 4, 4, 4, '#7A8A7A');
+    } else if (r.kind === KIND_ROCK) {
+      R(r.x - 12, r.y - 2, 24, 7, '#8A8F96');
+      R(r.x - 8, r.y - 6, 12, 5, '#9AA0A8');
+    } else {
+      R(r.x - 10, r.y - 8, 3, 14, '#6B5A44');
+      R(r.x + 2, r.y - 10, 3, 16, '#6B5A44');
+      R(r.x - 12, r.y - 2, 24, 3, '#6B5A44');
+    }
+  }
+
+  /** Pure decoration: flowers, grass tufts, mushrooms, shells, starfish.
+   * Small pixel blocks only; the night overlay dims them like the grass. */
+  function drawDecor(d) {
+    if (d.kind === 'tuft') {
+      R(d.x - 6, d.y - 8, 3, 8, '#3F9E58');
+      R(d.x - 1, d.y - 12, 3, 12, '#7CC184');
+      R(d.x + 4, d.y - 7, 3, 7, '#3F9E58');
+    } else if (d.kind === 'flower') {
+      const petal = ['#E86A7A', '#FFD166', '#FFFDF4'][d.tone] || '#E86A7A';
+      R(d.x - 1, d.y - 6, 2, 6, '#4E9A5F');
+      R(d.x - 5, d.y - 12, 4, 4, petal);
+      R(d.x + 1, d.y - 12, 4, 4, petal);
+      R(d.x - 2, d.y - 14, 4, 4, petal);
+      R(d.x - 1, d.y - 11, 3, 3, '#F2A93B');
+    } else if (d.kind === 'mushroom') {
+      R(d.x - 2, d.y - 4, 4, 4, '#FFFDF4');
+      R(d.x - 6, d.y - 10, 12, 6, '#E86A5A');
+      R(d.x - 4, d.y - 9, 2, 2, '#FFFDF4');
+      R(d.x + 2, d.y - 9, 2, 2, '#FFFDF4');
+    } else if (d.kind === 'shell') {
+      R(d.x - 6, d.y - 4, 12, 5, '#F7E8D8');
+      R(d.x - 4, d.y - 7, 8, 3, '#E8B4A0');
+      R(d.x - 2, d.y - 9, 4, 2, '#E8B4A0');
+    } else {
+      // Starfish.
+      R(d.x - 2, d.y - 10, 4, 5, '#F2A93B');
+      R(d.x - 7, d.y - 6, 14, 4, '#F2A93B');
+      R(d.x - 5, d.y - 2, 4, 5, '#E87A3B');
+      R(d.x + 1, d.y - 2, 4, 5, '#E87A3B');
+    }
+  }
+
+  function drawBush(r) {
+    // Bigger than before, on a dark backing with a ground shadow, and
+    // berries that are larger, brighter and glinted — a bush must read
+    // as food at a glance, not as another grass tuft.
+    R(r.x - 22, r.y + 10, 44, 5, 'rgba(46,42,38,0.22)');
+    R(r.x - 22, r.y - 20, 44, 24, '#234D2E');
+    R(r.x - 20, r.y - 18, 40, 20, PALETTE.berryLeaf);
+    R(r.x - 14, r.y - 24, 28, 10, '#5FBF6E');
+    for (let i = 0; i < r.hits; i += 1) {
+      const bx = r.x - 14 + i * 12;
+      R(bx, r.y - 8, 8, 8, '#F2546A');
+      R(bx + 1, r.y - 7, 2, 2, '#FFFDF4');
+    }
+  }
+
+  /** One pixel heart, 7x7 cells of 3 px: full red, left-half red for a
+   * half heart, pale for empty. A dark drop-shadow behind lifts it off
+   * the cream HUD. */
+  const HEART_BITS = [0b0110110, 0b1111111, 0b1111111, 0b1111111, 0b0111110, 0b0011100, 0b0001000];
+  function drawHeartBits(x, y, color, part) {
+    for (let row = 0; row < 7; row += 1) {
+      for (let col = 0; col < 7; col += 1) {
+        if (!(HEART_BITS[row] & (1 << (6 - col)))) continue;
+        if (part === 'left' && col > 3) continue;
+        R(x + col * 3, y + row * 3, 3, 3, color);
+      }
+    }
+  }
+  function drawHeart(x, y, idx, hp, flashing) {
+    const v = hp - idx * 20;
+    drawHeartBits(x + 2, y + 2, '#2E2A26', 'full');
+    if (flashing) drawHeartBits(x, y, '#FFFFFF', 'full');
+    else if (v >= 20) drawHeartBits(x, y, '#E86A5A', 'full');
+    else if (v > 0) {
+      drawHeartBits(x, y, '#F1D9D3', 'full');
+      drawHeartBits(x, y, '#E86A5A', 'left');
+    } else drawHeartBits(x, y, '#E8DCC8', 'full');
+  }
+
+  function drawFire(s, time, elapsed) {
+    // Round pixel glow: three stepped circles, no square blocks, radius a
+    // touch smaller than before so it stops washing out the forager.
+    px.globalAlpha = 0.10;
+    pixelCircle(s.x, s.y, 46, '#FF9F43');
+    px.globalAlpha = 0.12;
+    pixelCircle(s.x, s.y, 32, '#FFB347');
+    px.globalAlpha = 0.16;
+    pixelCircle(s.x, s.y, 18, '#FFD166');
+    px.globalAlpha = 1;
+    // Pop-in scale for the first 0.3 s after being built.
+    const age = elapsed - (s.born || 0);
+    const pop = age < 0.3 ? 1 + 0.4 * (1 - age / 0.3) : 1;
+    px.save();
+    px.translate(s.x, s.y);
+    px.scale(pop, pop);
+    px.translate(-s.x, -s.y);
+    R(s.x - 14, s.y + 6, 28, 6, '#6B4E33');
+    R(s.x - 10, s.y + 2, 20, 4, '#8A6B4F');
+    const frame = FLAMES[Math.floor(time * 8) % 3];
+    for (const [dx, dy, w, h, color] of frame) R(s.x + dx, s.y + dy, w, h, color);
+    px.restore();
+  }
+
+  function drawWall(s, elapsed) {
+    const age = elapsed - (s.born || 0);
+    const pop = age < 0.3 ? 1 + 0.4 * (1 - age / 0.3) : 1;
+    px.save();
+    px.translate(s.x, s.y);
+    px.scale(pop, pop);
+    px.translate(-s.x, -s.y);
+    // A standing fence, not a plank lying on the grass: a ground shadow,
+    // a dark backing, one horizontal rail, and five pointed stakes in
+    // alternating shades. The stakes rise 30 px above the ground line.
+    R(s.x - 22, s.y + 10, 44, 5, 'rgba(46,42,38,0.25)');
+    R(s.x - 23, s.y - 29, 46, 40, '#6B4E33');
+    R(s.x - 22, s.y - 6, 44, 5, '#A98F66');
+    const shades = ['#C9A876', '#B39468'];
+    for (let i = 0; i < 5; i += 1) {
+      const dx = s.x - 20 + i * 9;
+      const c = shades[i % 2];
+      R(dx + 2, s.y - 30, 3, 7, c);
+      R(dx, s.y - 24, 7, 35, c);
+    }
+    px.restore();
+  }
+
+  function drawWolf(wolf, time) {
+    const bob = Math.sin(time * 8 + wolf.phase) * 2;
+    const y = wolf.y + bob;
+    R(wolf.x - 24, y - 8, 8, 5, PALETTE.wolf);
+    R(wolf.x - 18, y - 4, 36, 12, PALETTE.wolf);
+    R(wolf.x + 12, y - 12, 14, 12, PALETTE.wolf);
+    R(wolf.x + 14, y - 18, 4, 6, PALETTE.wolf);
+    R(wolf.x + 20, y - 18, 4, 6, PALETTE.wolf);
+    R(wolf.x - 12, y + 8, 5, 6, PALETTE.wolf);
+    R(wolf.x + 8, y + 8, 5, 6, PALETTE.wolf);
+    R(wolf.x + 21, y - 9, 3, 3, PALETTE.wolfEye);
+    text('WOLF', wolf.x, y - 24, 12, '#FFD166', 'center', '700');
+  }
+
+  function drawPlayer(player, time, now) {
+    // Walk bounce: 2 px hop while moving, flat while standing.
+    const moved = Math.abs(player.x - prevX) + Math.abs(player.y - prevY) > 0.5;
+    if (moved) walkPhase += 0.22;
+    prevX = player.x;
+    prevY = player.y;
+    const bounce = moved && Math.sin(walkPhase) > 0 ? -2 : 0;
+    const y = player.y + bounce;
+    const flashWhite = now - lastHitAt < 150;
+    const coat = flashWhite ? '#FFFFFF' : PALETTE.playerCoat;
+    const hood = flashWhite ? '#FFFFFF' : PALETTE.playerHood;
+    const outline = '#2E2A26';
+    R(player.x - 18, player.y + 19, 36, 6, 'rgba(46,42,38,0.25)');
+    // 1.25x the old sprite, with a dark outline block behind coat and hood
+    // so the forager reads against pale grass and fire glow alike.
+    R(player.x - 16, y - 4, 32, 24, outline);
+    R(player.x - 14, y - 2, 28, 20, coat);
+    R(player.x - 13, y - 17, 26, 16, outline);
+    R(player.x - 11, y - 15, 22, 12, hood);
+    R(player.x - 14, y + 3, 28, 5, flashWhite ? '#FFFFFF' : PALETTE.playerScarf);
+    if (!flashWhite) {
+      R(player.x - 6, y - 9, 3, 3, '#2E2A26');
+      R(player.x + 4, y - 9, 3, 3, '#2E2A26');
+    }
+    if (player.invulnerable > 0 && Math.floor(player.invulnerable * 10) % 2 === 0) {
+      R(player.x - 18, y - 18, 36, 2, 'rgba(255,255,255,0.9)');
+      R(player.x - 18, y + 18, 36, 2, 'rgba(255,255,255,0.9)');
+    }
+    // Dark pill behind the label, drawn after the fire, so YOU never sits
+    // on bare glow.
+    R(player.x - 16, y - 38, 32, 14, 'rgba(46,42,38,0.55)');
+    text('YOU', player.x, y - 27, 12, '#FFFFFF', 'center', '700');
+  }
+
+  function drawHud(state, now) {
+    const night = isNight(state.timeOfDay);
+    const clock = dayClock(state.timeOfDay);
+    R(0, 0, FIELD.width, 64, PALETTE.hud);
+    R(0, 64, FIELD.width, 2, PALETTE.hudBorder);
+    text('MOSSLIGHT ISLE', 20, 28, 20, PALETTE.text, 'left', '800');
+    // Day, clock and score share the second row: the day is bold and
+    // coloured, and the score pops a size up for 250 ms when it changes.
+    text(`DAY ${state.day}`, 20, 52, 15, night ? '#4A4E8A' : '#C47A1A', 'left', '800');
+    text(clock, 88, 52, 15, PALETTE.muted, 'left', '600');
+    text('SCORE', 150, 52, 13, PALETTE.muted, 'left', '700');
+    const pop = performance.now() < scorePopUntil;
+    text(String(state.score), 204, 52, pop ? 19 : 16, PALETTE.text, 'left', '800');
+    text('HEALTH', 300, 26, 13, PALETTE.muted, 'left', '700');
+    // Five pixel hearts, one per 20 HP: full / half / empty. The number
+    // stays beside them, so the life readout reads at a glance.
+    const hp = Math.max(0, Math.round(state.player.hp));
+    for (let i = 0; i < 5; i += 1) {
+      drawHeart(296 + i * 27, 30, i, hp, now < heartFlashUntil && i === heartFlashIdx);
+    }
+    text(`${hp}/100`, 432, 46, 14, PALETTE.text, 'left', '700');
+    text('HUNGER', 500, 26, 13, PALETTE.muted, 'left', '700');
+    drawBar(500, 32, 150, 16, state.player.hunger / 100, PALETTE.hunger, PALETTE.hungerBack);
+    text(`${Math.round(state.player.hunger)}`, 658, 46, 15, PALETTE.text, 'left', '700');
+    const chips = [
+      ['WOOD', state.inventory.wood, '#8A6B4F'],
+      ['STONE', state.inventory.stone, '#7C8590'],
+      ['BERRY', state.inventory.berry, '#E86A7A'],
+    ];
+    let cx = 720;
+    for (const [label, count, color] of chips) {
+      R(cx - 1, 13, 110, 38, '#2E2A26');
+      R(cx, 14, 108, 36, '#F7F1DE');
+      R(cx + 10, 26, 12, 12, color);
+      text(label, cx + 30, 30, 12, PALETTE.muted, 'left', '700');
+      text(String(count), cx + 30, 46, 16, PALETTE.text, 'left', '800');
+      cx += 118;
+    }
+    // Built count: the word, then a small square icon + count per kind.
+    // (Emoji / unicode glyphs blur into boxes in the pixel font, so the
+    // icons are plain coloured squares.)
+    text('BUILT', 1074, 30, 13, PALETTE.text, 'left', '700');
+    R(1074, 40, 12, 12, '#FF9F43');
+    text(String(state.built.campfires), 1090, 54, 14, PALETTE.text, 'left', '800');
+    R(1112, 40, 12, 12, '#C9A876');
+    text(String(state.built.walls), 1128, 54, 14, PALETTE.text, 'left', '800');
+    // Music + mute toggles, top-right. Short labels so both fit next
+    // to BUILT: MUS for music, SFX for sound effects (the help line
+    // below spells out the keys).
+    R(MUSIC_BUTTON.x - 1, MUSIC_BUTTON.y - 1, MUSIC_BUTTON.w + 2, MUSIC_BUTTON.h + 2, '#2E2A26');
+    R(MUSIC_BUTTON.x, MUSIC_BUTTON.y, MUSIC_BUTTON.w, MUSIC_BUTTON.h, musicOn ? '#FFFDF4' : '#B9B2A6');
+    text(musicOn ? 'MUS ON' : 'MUS OFF', MUSIC_BUTTON.x + MUSIC_BUTTON.w / 2, MUSIC_BUTTON.y + 24, 12, PALETTE.text, 'center', '700');
+    R(MUTE_BUTTON.x - 1, MUTE_BUTTON.y - 1, MUTE_BUTTON.w + 2, MUTE_BUTTON.h + 2, '#2E2A26');
+    R(MUTE_BUTTON.x, MUTE_BUTTON.y, MUTE_BUTTON.w, MUTE_BUTTON.h, muted ? '#B9B2A6' : '#FFFDF4');
+    text(muted ? 'SFX OFF' : 'SFX ON', MUTE_BUTTON.x + MUTE_BUTTON.w / 2, MUTE_BUTTON.y + 24, 12, PALETTE.text, 'center', '700');
+  }
+
+  function drawButtons(state) {
+    const defs = [BUTTONS.fire, BUTTONS.wall, BUTTONS.eat];
+    for (const button of defs) {
+      const affordable =
+        button === BUTTONS.fire
+          ? state.inventory.wood >= 3 && state.inventory.stone >= 2
+          : button === BUTTONS.wall
+            ? state.inventory.wood >= 2
+            : state.inventory.berry >= 1;
+      R(button.x - 2, button.y - 2, button.w + 4, button.h + 4, '#1E1B18');
+      // Unaffordable buttons used to be pale grey with white text —
+      // unreadable. Darker grey keeps the label legible.
+      R(button.x, button.y, button.w, button.h, affordable ? '#2E2A26' : '#8A8378');
+      R(button.x, button.y + button.h - 5, button.w, 5, 'rgba(0,0,0,0.25)');
+      text(button.label, button.x + button.w / 2, button.y + 26, 14, '#FFFDF4', 'center', '700');
+    }
+    px.font = `600 13px ${FONT}`;
+    const help = 'WASD move  E gather  B fire  N wall blocks wolves  Q eat  P pause  M sfx  G music';
+    const helpW = px.measureText(help).width + 32;
+    R(640 - helpW / 2, 638, helpW, 24, 'rgba(46,42,38,0.55)');
+    text(help, 640, 656, 13, 'rgba(255,253,244,0.9)', 'center', '600');
+  }
+
+  /** The nearest live resource within gather reach, or null. Same rule
+   * as the world's nearestResource, computed here from state alone so
+   * the renderer never reaches into the simulation. */
+  function nearestGatherable(state) {
+    let best = null;
+    let bestDist = PLAYER.gatherRange;
+    for (const r of state.resources) {
+      if (!r.active) continue;
+      const d = Math.hypot(state.player.x - r.x, state.player.y - r.y);
+      if (d < bestDist) {
+        bestDist = d;
+        best = r;
+      }
+    }
+    return best;
+  }
+
+  /** Gold pulsing corner brackets + ground bar + floating E over the
+   * nearest gatherable resource, so the player knows what E does
+   * without reading the hint line. Follows the player: walk away and
+   * it jumps to the next nearest resource. */
+  function drawHighlight(r, elapsed) {
+    const pulse = 0.6 + 0.4 * Math.sin(elapsed * 5);
+    const gold = '#FFD166';
+    let box;
+    if (r.kind === KIND_TREE) box = [r.x - 28, r.y - 58, 56, 76];
+    else if (r.kind === KIND_ROCK) box = [r.x - 26, r.y - 30, 52, 44];
+    else box = [r.x - 26, r.y - 28, 52, 42];
+    const bx = box[0];
+    const by = box[1];
+    const bw = box[2];
+    const bh = box[3];
+    const L = 10;
+    const T = 3;
+    px.globalAlpha = pulse;
+    R(bx, by, L, T, gold);
+    R(bx, by, T, L, gold);
+    R(bx + bw - L, by, L, T, gold);
+    R(bx + bw - T, by, T, L, gold);
+    R(bx, by + bh - T, L, T, gold);
+    R(bx, by + bh - L, T, L, gold);
+    R(bx + bw - L, by + bh - T, L, T, gold);
+    R(bx + bw - T, by + bh - L, T, L, gold);
+    R(r.x - 18, by + bh + 4, 36, 3, gold);
+    px.globalAlpha = 1;
+    const bob = Math.sin(elapsed * 4) * 3;
+    R(r.x - 11, by - 24 + bob, 22, 18, 'rgba(46,42,38,0.55)');
+    text('E', r.x, by - 10 + bob, 14, '#FFD166', 'center', '800');
+  }
+
+  function drawField(state, now, screen) {
+    const night = smoothNight;
+    const sky = mix(PALETTE.skyDay, PALETTE.skyNight, night);
+    const grass = mix(PALETTE.grassDay, PALETTE.grassNight, night);
+    const grassDark = mix(PALETTE.grassDarkDay, PALETTE.grassDarkNight, night);
+    R(0, 0, FIELD.width, FIELD.height, sky);
+    R(0, 64, FIELD.width, FIELD.height - 64, grass);
+    R(180, 300, 120, 46, grassDark);
+    R(520, 180, 150, 52, grassDark);
+    R(900, 420, 170, 54, grassDark);
+    R(1080, 180, 130, 44, grassDark);
+    R(420, 560, 180, 50, grassDark);
+    R(760, 300, 120, 42, grassDark);
+    // Beach: a sand band with jagged teeth along the island's edges, so
+    // the frame reads as an island at a glance. Under the HUD, above
+    // the buttons; the night overlay dims it like the grass.
+    const sand = mix(PALETTE.sandDay, PALETTE.sandNight, night);
+    const foam = mix('#FFFFFF', '#8A90B0', night);
+    R(0, 64, FIELD.width, 22, sand);
+    R(0, 698, FIELD.width, 22, sand);
+    R(0, 64, 22, FIELD.height - 64, sand);
+    R(FIELD.width - 22, 64, 22, FIELD.height - 64, sand);
+    for (let y = 108; y < 680; y += 52) {
+      R(22, y, 10, 14, sand);
+      R(FIELD.width - 32, y + 26, 10, 14, sand);
+    }
+    for (let x = 60; x < 1240; x += 72) {
+      R(x, 86, 14, 8, sand);
+      R(x + 36, 690, 14, 8, sand);
+    }
+    for (let y = 120; y < 680; y += 104) {
+      R(4, y, 6, 4, foam);
+      R(FIELD.width - 10, y + 52, 6, 4, foam);
+    }
+    // Pure decoration: flowers, tufts, mushrooms, shells, starfish.
+    for (const d of state.decorations || []) drawDecor(d);
+    // Pond, top-left: stepped pixel blocks.
+    R(90, 120, 180, 50, night > 0.5 ? PALETTE.pondNight : PALETTE.pond);
+    R(110, 108, 140, 74, night > 0.5 ? PALETTE.pondNight : PALETTE.pond);
+    R(120, 118, 60, 10, 'rgba(255,255,255,0.35)');
+    text('POND', 180, 152, 12, 'rgba(255,255,255,0.85)', 'center', '700');
+
+    for (const s of state.structures) {
+      if (s.kind === 'wall') drawWall(s, state.elapsed);
+    }
+    for (const r of state.resources) {
+      if (!r.active) { drawSpent(r); continue; }
+      if (r.kind === KIND_TREE) drawTree(r, night);
+      else if (r.kind === KIND_ROCK) drawRock(r);
+      else drawBush(r);
+    }
+    for (const s of state.structures) {
+      if (s.kind === 'fire') drawFire(s, state.elapsed, state.elapsed);
+    }
+    for (const wolf of state.wolves) {
+      if (wolf.active) drawWolf(wolf, state.elapsed);
+    }
+    drawPlayer(state.player, state.elapsed, now);
+
+    if (night > 0) {
+      px.globalAlpha = 0.38 * night;
+      R(0, 64, FIELD.width, FIELD.height - 64, '#181A40');
+      px.globalAlpha = 1;
+    }
+    // Nearest gatherable resource: gold pulsing corner brackets, a
+    // ground bar and a floating E, drawn after the night overlay so it
+    // stays bright at night too. Only while actually playing — never
+    // on the title, pause or game-over panels.
+    if (screen === SCREEN_PLAY && !state.gameOver) {
+      const near = nearestGatherable(state);
+      if (near) drawHighlight(near, state.elapsed);
+    }
+    // Floating +1 texts: dark offset copy + white, as labels so they
+    // stay crisp; the fade is carried in the label alpha.
+    for (const f of state.floats) {
+      if (!f.active) continue;
+      const a = Math.min(1, f.life);
+      text(f.text, f.x + 2, f.y + 2, 16, '#2E2A26', 'center', '800', a);
+      text(f.text, f.x, f.y, 16, '#FFFFFF', 'center', '800', a);
+    }
+    if (state.message) {
+      px.font = `600 15px ${FONT}`;
+      const w = px.measureText(state.message).width + 32;
+      R(640 - w / 2, 76, w, 30, 'rgba(46,42,38,0.85)');
+      text(state.message, 640, 96, 15, '#FFFDF4', 'center', '600');
+    }
+    if (!state.gameOver) {
+      // A dark pill behind the hint line, so white text reads on pale
+      // daylight grass without painting over the whole field.
+      const hint = 'E - Gather when close to a tree, rock or berry bush';
+      px.font = `600 13px ${FONT}`;
+      const hw = px.measureText(hint).width + 32;
+      R(640 - hw / 2, 606, hw, 26, 'rgba(46,42,38,0.55)');
+      text(hint, 640, 624, 13, 'rgba(255,255,255,0.85)', 'center', '600');
+    }
+  }
+
+  function drawParticles() {
+    for (const p of particles) {
+      if (!p.active) continue;
+      px.globalAlpha = Math.max(0, p.life / p.max);
+      R(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size, p.color);
+    }
+    px.globalAlpha = 1;
+  }
+
+  function drawPanel(title, lines, prompt) {
+    px.globalAlpha = 0.45;
+    R(0, 64, FIELD.width, FIELD.height - 64, '#2E2A26');
+    px.globalAlpha = 1;
+    const width = 640;
+    const height = 150 + lines.length * 32;
+    const x = (FIELD.width - width) / 2;
+    const y = (FIELD.height - height) / 2;
+    R(x - 3, y - 3, width + 6, height + 6, '#2E2A26');
+    R(x, y, width, height, PALETTE.hud);
+    text(title, FIELD.width / 2, y + 62, 40, PALETTE.text, 'center', '800');
+    for (let i = 0; i < lines.length; i += 1) {
+      text(lines[i], FIELD.width / 2, y + 104 + i * 32, 18, PALETTE.muted, 'center', '600');
+    }
+    text(prompt, FIELD.width / 2, y + height - 30, 18, '#C47A1A', 'center', '700');
+  }
+
+  function spawnBurst(x, y, colors, n, speed, grav, size) {
+    let spawned = 0;
+    for (const p of particles) {
+      if (spawned >= n) break;
+      if (p.active) continue;
+      const a = Math.random() * Math.PI * 2;
+      const v = speed * (0.5 + Math.random() * 0.8);
+      p.active = true;
+      p.x = x;
+      p.y = y;
+      p.vx = Math.cos(a) * v;
+      p.vy = Math.sin(a) * v - speed * 0.4;
+      p.max = 0.5 + Math.random() * 0.3;
+      p.life = p.max;
+      p.color = colors[Math.floor(Math.random() * colors.length)];
+      p.size = size || 5;
+      p.grav = grav === undefined ? 260 : grav;
+      spawned += 1;
+    }
+  }
+
+  /** Paint one frame: field + particles + flash, then HUD, buttons, panel. */
+  function draw(state, screen, best, opts) {
+    const now = performance.now();
+    labels.length = 0;
+    const dt = lastNow ? Math.min(0.1, (now - lastNow) / 1000) : 0.016;
+    lastNow = now;
+    if (opts) muted = !!opts.muted;
+    if (opts && opts.musicOn !== undefined) musicOn = !!opts.musicOn;
+    // Day/night crossfade: ~1 s to the new light, snapped for screenshots.
+    const target = nightFactor(state.timeOfDay);
+    if (opts && opts.snap) smoothNight = target;
+    else if (smoothNight < target) smoothNight = Math.min(target, smoothNight + dt);
+    else if (smoothNight > target) smoothNight = Math.max(target, smoothNight - dt);
+    // Score pop: a bigger score number for 250 ms after it changes.
+    if (state.score !== lastScore) {
+      if (state.score > lastScore) scorePopUntil = now + 250;
+      lastScore = state.score;
+    }
+    // Heart flash: the heart that just lost health flashes white for
+    // 300 ms. A heal (reset) never flashes.
+    const hpNow = Math.round(state.player.hp);
+    if (hpNow < lastHp) {
+      heartFlashUntil = now + 300;
+      heartFlashIdx = Math.max(0, Math.min(4, Math.floor(hpNow / 20)));
+    }
+    lastHp = hpNow;
+    // Particles.
+    for (const p of particles) {
+      if (!p.active) continue;
+      p.life -= dt;
+      if (p.life <= 0) { p.active = false; continue; }
+      p.vy += p.grav * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+    }
+    // Shake.
+    let sx = 0;
+    let sy = 0;
+    if (now < shakeUntil) {
+      sx = (Math.random() * 2 - 1) * 5;
+      sy = (Math.random() * 2 - 1) * 5;
+    }
+    // Draw everything to the low-res buffer.
+    px.setTransform(1, 0, 0, 1, 0, 0);
+    px.imageSmoothingEnabled = false;
+    R(0, 0, PIXEL.width, PIXEL.height, '#F7F1DE');
+    px.setTransform(PIXEL.scale, 0, 0, PIXEL.scale, sx * PIXEL.scale, sy * PIXEL.scale);
+    drawField(state, now, screen);
+    drawParticles();
+    if (now < flashUntil) {
+      px.globalAlpha = 0.28;
+      R(0, 64, FIELD.width, FIELD.height - 64, flashColor);
+      px.globalAlpha = 1;
+    }
+    drawHud(state, now);
+    drawButtons(state);
+    if (screen === SCREEN_TITLE) {
+      drawPanel('Mosslight Isle', [
+        'A tiny island. One forager. One long night.',
+        'Gather wood, stone and berries by day.',
+        'Build a campfire before dark - wolves fear its light.',
+        `Best score ${best}  ·  Survive, gather, build, eat.`,
+      ], 'Press Space or click to start');
+    } else if (screen === SCREEN_PAUSED) {
+      drawPanel('Paused', ['The island will wait for you.'], 'Press P to resume');
+    } else if (screen === SCREEN_OVER) {
+      drawPanel('Night took you...', [
+        `You survived ${state.day} day${state.day === 1 ? '' : 's'} · Score ${state.score}`,
+        `Gathered ${state.gathered} · Built ${state.built.campfires} fires, ${state.built.walls} walls`,
+      ], 'Press Space or click to try again');
+    }
+    // Upscale nearest-neighbour onto the real canvas.
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.fillStyle = '#F7F1DE';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(off, view.x, view.y, PIXEL.width * view.scale, PIXEL.height * view.scale);
+    // Text last, at full display resolution: one logical unit is
+    // PIXEL.scale * view.scale device pixels, so a 14 px label is
+    // rasterised at 14 px on a 1280 screen and 21 px on a 1920 screen —
+    // never as a 7 px smudge in the half-res buffer. The shake offset
+    // is applied in the same units so world labels stay glued to their
+    // sprites while the screen shakes.
+    const s = view.scale * PIXEL.scale;
+    ctx.setTransform(s, 0, 0, s, view.x + sx * s, view.y + sy * s);
+    ctx.textBaseline = 'alphabetic';
+    for (const l of labels) {
+      ctx.font = `${l.weight} ${l.size}px ${FONT}`.trim();
+      ctx.fillStyle = l.color;
+      ctx.textAlign = l.align;
+      ctx.globalAlpha = l.alpha;
+      ctx.fillText(l.value, l.x, l.y);
+    }
+    ctx.globalAlpha = 1;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+  }
+
+  resize();
+  window.addEventListener('resize', resize);
+  return {
+    draw,
+    /** Square-particle burst at logical (x, y). */
+    burst(x, y, colors, n, speed, grav, size) {
+      spawnBurst(x, y, colors, n || 7, speed || 120, grav, size);
+    },
+    /** Screen shake for ms milliseconds. */
+    shake(ms) { shakeUntil = performance.now() + (ms || 150); },
+    /** Full-field colour flash. */
+    flash(color) {
+      flashColor = color || '#E86A5A';
+      flashUntil = performance.now() + 150;
+    },
+    /** Mark the player as just-hit so it flashes white. */
+    hitFlash() { lastHitAt = performance.now(); },
+  };
+}
+
+
+// ---- shots.js ----
+// The screenshot scenes behind ?shot=gather|night|build|hungry. Each
+// one drives the real game forward from a fresh world — walking the
+// forager to real trees / rocks / bushes and pressing the real gather /
+// build rules — so the frame is what a short game really looks like,
+// and the same seed always gives the same frame. The hungry scene
+// additionally sets the real hunger value low and the real inventory
+// full, then renders one frame.
+
+const SAMPLE = STEP;
+
+/** Steer the player toward (x, y) for one step; returns the input. */
+function steerTo(state, x, y) {
+  const dx = x - state.player.x;
+  const dy = y - state.player.y;
+  const len = Math.hypot(dx, dy) || 1;
+  if (len < 24) return { dx: 0, dy: 0, gather: false, buildFire: false, buildWall: false, eat: false };
+  return { dx: dx / len, dy: dy / len, gather: false, buildFire: false, buildWall: false, eat: false };
+}
+
+function walkTo(world, x, y, maxSteps) {
+  for (let i = 0; i < maxSteps; i += 1) {
+    const input = steerTo(world.state, x, y);
+    world.step(SAMPLE, input);
+    if (Math.hypot(x - world.state.player.x, y - world.state.player.y) < 24) return;
+  }
+}
+
+function nearestOfKind(state, kind) {
+  let best = null;
+  let bestDist = Infinity;
+  for (const r of state.resources) {
+    if (!r.active || r.kind !== kind) continue;
+    const d = Math.hypot(r.x - state.player.x, r.y - state.player.y);
+    if (d < bestDist) {
+      bestDist = d;
+      best = r;
+    }
+  }
+  return best;
+}
+
+function nearestAny(state) {
+  let best = null;
+  let bestDist = Infinity;
+  for (const r of state.resources) {
+    if (!r.active) continue;
+    const d = Math.hypot(r.x - state.player.x, r.y - state.player.y);
+    if (d < bestDist) {
+      bestDist = d;
+      best = r;
+    }
+  }
+  return best;
+}
+
+/** Walk to a resource of `kind` and gather it until it is spent. */
+function gatherOne(world, kind, maxSteps) {
+  for (let i = 0; i < maxSteps; i += 1) {
+    const target = nearestOfKind(world.state, kind);
+    if (target === null) return;
+    const input = steerTo(world.state, target.x, target.y);
+    const near = Math.hypot(target.x - world.state.player.x, target.y - world.state.player.y) < 58;
+    world.step(SAMPLE, { ...input, gather: near, buildFire: false, buildWall: false, eat: false });
+    if (!target.active) return;
+    if (world.state.gameOver) return;
+  }
+}
+
+function idle(world, seconds) {
+  for (let i = 0; i < 60 * seconds; i += 1) {
+    world.step(SAMPLE, { dx: 0, dy: 0, gather: false, buildFire: false, buildWall: false, eat: false });
+    if (world.state.gameOver) return;
+  }
+}
+
+/**
+ * Set `world` to the named scene and return the screen to draw over it.
+ * gather: bright day, forager beside a tree with wood + stone already held.
+ * night: deep night, wolves close to the forager beside a lit campfire.
+ * build: day, a fresh campfire and a wall beside the forager.
+ * hungry: day, inventory full, hunger low, a wolf watching from afar.
+ */
+function stageShot(name, world) {
+  world.reset();
+  const state = world.state;
+  if (name === 'night') {
+    gatherOne(world, 0, 60 * 12);
+    gatherOne(world, 1, 60 * 12);
+    world.step(STEP, { dx: 0, dy: 0, gather: false, buildFire: true, buildWall: false, eat: false });
+    // Jump to night, then let the wolves close in for a few seconds.
+    state.timeOfDay = 0.72;
+    state.nightSpawned = false;
+    idle(world, 4);
+    return { screen: SCREEN_PLAY };
+  }
+  if (name === 'night2') {
+    // Verification-only scene (not in shots.json): jump to the end of
+    // day 1, then into night 2, so the wolf count for later nights can
+    // be checked: night 2 must spawn 4 wolves.
+    gatherOne(world, 0, 60 * 12);
+    gatherOne(world, 1, 60 * 12);
+    world.step(STEP, { dx: 0, dy: 0, gather: false, buildFire: true, buildWall: false, eat: false });
+    state.timeOfDay = 0.985;
+    for (let i = 0; i < 60 * 80; i += 1) {
+      world.step(SAMPLE, { dx: 0, dy: 0, gather: false, buildFire: false, buildWall: false, eat: false });
+      if (state.day === 2 && state.nightSpawned) break;
+      if (state.gameOver) break;
+    }
+    idle(world, 4);
+    return { screen: SCREEN_PLAY };
+  }
+  if (name === 'build') {
+    gatherOne(world, 0, 60 * 14);
+    gatherOne(world, 0, 60 * 14);
+    gatherOne(world, 1, 60 * 14);
+    walkTo(world, 640, 420, 60 * 6);
+    world.step(STEP, { dx: 0, dy: 0, gather: false, buildFire: false, buildWall: true, eat: false });
+    world.step(STEP, { dx: 0, dy: 0, gather: false, buildFire: true, buildWall: false, eat: false });
+    idle(world, 2);
+    return { screen: SCREEN_PLAY };
+  }
+  if (name === 'hungry') {
+    gatherOne(world, 0, 60 * 10);
+    gatherOne(world, 1, 60 * 10);
+    gatherOne(world, 2, 60 * 10);
+    state.inventory.wood = 9;
+    state.inventory.stone = 7;
+    state.inventory.berry = 6;
+    state.player.hunger = 18;
+    state.player.hp = 64;
+    state.timeOfDay = 0.30;
+    walkTo(world, 700, 430, 60 * 3);
+    idle(world, 2);
+    return { screen: SCREEN_PLAY };
+  }
+  // Default: gather — bright morning, forager near the centre with wood
+  // and stone already held, in play (no title panel, so the HUD, the
+  // tree and the inventory all read in the shot). Ends beside a live
+  // resource, so the nearest-resource highlight and the floating E read
+  // too: the frame must show at a glance what is gatherable and what
+  // is decor.
+  gatherOne(world, 0, 60 * 10);
+  gatherOne(world, 1, 60 * 8);
+  walkTo(world, 640, 430, 60 * 6);
+  const near = nearestAny(world.state);
+  if (near) walkTo(world, near.x + 34, near.y, 60 * 6);
+  idle(world, 1);
+  return { screen: SCREEN_PLAY };
+}
+
+
+// ---- main.js ----
+// Boot and the one loop: input is read every frame, the world advances
+// in fixed 1/60 s steps, and the renderer paints what is there. The game
+// moves between four screens: title, play, paused and game over. World
+// events coming back from step() are turned into juice here: pixel sound
+// effects (sfx.js, Web Audio only) and renderer particles / shake / flash.
+//
+// ?seed=N fixes the island. ?shot=gather|night|build|hungry (with
+// &seed=N) stages that scene instead of running the loop, paints it a
+// few times (so the day/night crossfade settles) and sets
+// window.__shotReady for a screenshot.
+/** The longest frame the loop catches up on; a longer stall is dropped. */
+const MAX_FRAME = 0.25;
+
+const params = new URLSearchParams(window.location.search);
+const shot = params.get('shot');
+const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
+const seed = Number.isInteger(seedParam) ? seedParam : 7;
+
+const canvas = document.getElementById('game');
+const status = document.getElementById('status');
+const world = createWorld(createRandom(seed));
+const renderer = createRenderer(canvas);
+const sfx = createSfx();
+const bgm = createBgm();
+
+// Test / debug hook (read-only state access; changes nothing in play).
+window.__mosslight = { world, bgm, sfx };
+
+// Audio starts only after a real gesture (autoplay rules): any key or
+// pointer press unlocks it. Before that every sfx call is a silent no-op.
+window.addEventListener('pointerdown', () => { sfx.unlock(); bgm.unlock(); });
+window.addEventListener('keydown', () => { sfx.unlock(); bgm.unlock(); });
+
+/** Turn world events into sound + particles. Only called while playing. */
+function playFx(events) {
+  const state = world.state;
+  if (events & EVENT_GATHER) {
+    const g = state.lastGather;
+    if (g) {
+      // One sound per material, so the player hears what they got:
+      // wood knocks low, stone clinks high, berries pop soft.
+      if (g.kind === 0) sfx.chopWood();
+      else if (g.kind === 1) sfx.chipStone();
+      else sfx.pickBerry();
+      const color = g.kind === 0 ? ['#3F9E58', '#8A6B4F'] : g.kind === 1 ? ['#9AA3AD', '#7C8590'] : ['#E86A7A', '#4E9A5F'];
+      renderer.burst(g.x, g.y - 10, color, 7, 130, 260, 5);
+    }
+  }
+  if (events & EVENT_BUILD_FIRE) {
+    sfx.buildFire();
+    const b = state.lastBuild;
+    if (b) renderer.burst(b.x, b.y, ['#FF9F43', '#FFD166', '#FFB347'], 10, 150, 200, 6);
+  }
+  if (events & EVENT_BUILD_WALL) {
+    sfx.buildWall();
+    const b = state.lastBuild;
+    if (b) renderer.burst(b.x, b.y, ['#C9A876', '#8A6B4F'], 8, 120, 220, 5);
+  }
+  if (events & EVENT_EAT) {
+    sfx.eat();
+    const e = state.lastEat;
+    if (e) renderer.burst(e.x, e.y - 14, ['#7CC184', '#E86A7A', '#FFD166'], 8, 70, -60, 5);
+  }
+  if (events & EVENT_HIT) {
+    sfx.hit();
+    renderer.shake(150);
+    renderer.flash('#E86A5A');
+    renderer.hitFlash();
+  }
+  if (events & EVENT_NIGHT) { sfx.night(); bgm.setMode('night'); }
+  if (events & EVENT_DAY) { sfx.day(); bgm.setMode('day'); }
+  if (events & EVENT_OVER) { sfx.over(); bgm.setMode('night'); }
+}
+
+function runShot(name) {
+  const scene = stageShot(name, world);
+  // Let the screenshot show juice too: a gather burst at the forager
+  // and a build burst at the campfire, if the scene built one.
+  renderer.burst(world.state.player.x, world.state.player.y - 10, ['#3F9E58', '#8A6B4F'], 7, 130, 260, 5);
+  for (const s of world.state.structures) {
+    if (s.kind === 'fire') renderer.burst(s.x, s.y, ['#FF9F43', '#FFD166'], 8, 140, 200, 6);
+  }
+  let painted = 0;
+  function paint() {
+    // Snap the day/night crossfade so a night shot is actually night.
+    const opts = { snap: true, muted: sfx.isMuted(), musicOn: true };
+    renderer.draw(world.state, scene.screen, world.state.score, opts);
+    painted += 1;
+    if (painted < 12) requestAnimationFrame(paint);
+    else window.__shotReady = true;
+  }
+  requestAnimationFrame(paint);
+}
+
+function runGame() {
+  const input = createInput(canvas);
+  let screen = SCREEN_TITLE;
+  let best = 0;
+  let accumulator = 0;
+  let last = performance.now();
+
+  function announce(message) {
+    status.textContent = message;
+  }
+
+  function startGame() {
+    sfx.unlock();
+    sfx.start();
+    bgm.unlock();
+    bgm.start();
+    bgm.setPaused(false);
+    bgm.setMode('day');
+    world.reset();
+    accumulator = 0;
+    screen = SCREEN_PLAY;
+    announce('Playing. Gather by day, build a fire before night.');
+  }
+
+  function endGame() {
+    screen = SCREEN_OVER;
+    if (world.state.score > best) best = world.state.score;
+    announce(`Game over. Score ${world.state.score}.`);
+  }
+
+  function inRect(click, r) {
+    return click.x >= r.x && click.x <= r.x + r.w && click.y >= r.y && click.y <= r.y + r.h;
+  }
+
+  function handleClick(click) {
+    if (click === null) return false;
+    // Mute / music toggles work on every screen, and swallow the click
+    // so it never also starts the game from the title screen.
+    if (inRect(click, MUTE_BUTTON)) {
+      sfx.toggleMute();
+      return true;
+    }
+    if (inRect(click, MUSIC_BUTTON)) {
+      bgm.toggleMusic();
+      return true;
+    }
+    if (screen !== SCREEN_PLAY) return false;
+    if (inRect(click, BUTTONS.fire)) {
+      const before = world.state.built.campfires;
+      world.buildCampfire();
+      if (world.state.built.campfires > before) playFx(EVENT_BUILD_FIRE);
+    } else if (inRect(click, BUTTONS.wall)) {
+      const before = world.state.built.walls;
+      world.buildWall();
+      if (world.state.built.walls > before) playFx(EVENT_BUILD_WALL);
+    } else if (inRect(click, BUTTONS.eat)) {
+      const before = world.state.inventory.berry;
+      world.eatBerry();
+      if (world.state.inventory.berry < before) playFx(EVENT_EAT);
+    }
+    return false;
+  }
+
+  function handleActions() {
+    const actions = input.takeActions();
+    const click = input.takeClick();
+    if (actions & ACTION_MUTE) sfx.toggleMute();
+    if (actions & ACTION_MUSIC) bgm.toggleMusic();
+    if (handleClick(click)) return;
+    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
+    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
+      screen = SCREEN_PAUSED;
+      bgm.setPaused(true);
+      announce('Paused.');
+    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
+      screen = SCREEN_PLAY;
+      bgm.setPaused(false);
+      announce('Playing.');
+    }
+  }
+
+  function step() {
+    if (screen === SCREEN_TITLE) {
+      world.step(STEP, { dx: 0, dy: 0, gather: false, buildFire: false, buildWall: false, eat: false });
+      return;
+    }
+    const gameActions = input.takeGameActions();
+    const dir = input.direction();
+    const events = world.step(STEP, { dx: dir.dx, dy: dir.dy, ...gameActions });
+    playFx(events);
+    if (events & EVENT_OVER) endGame();
+    else if (events & EVENT_HIT) announce(`A wolf bit you. Health ${Math.round(world.state.player.hp)}.`);
+  }
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
+    last = now;
+    handleActions();
+    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
+      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
+        step();
+        accumulator -= STEP;
+      }
+    } else {
+      accumulator = 0;
+    }
+    renderer.draw(world.state, screen, best, { muted: sfx.isMuted(), musicOn: bgm.isMusicOn() });
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && screen === SCREEN_PLAY) {
+      screen = SCREEN_PAUSED;
+      bgm.setPaused(true);
+      announce('Paused.');
+    }
+  });
+
+  announce('Mosslight Isle. Press Space or click to start.');
+  requestAnimationFrame(frame);
+}
+
+if (shot) runShot(shot);
+else runGame();
+
+</script>
+<script>
+
+(function(){
+  if (new URLSearchParams(window.location.search).has('shot')) return;
+  var pad = document.createElement('div');
+  pad.style.cssText = 'position:fixed;left:12px;bottom:12px;display:grid;grid-template-columns:repeat(3,52px);grid-template-rows:repeat(3,52px);gap:6px;z-index:10;';
+  function mk(label, code){
+    var b = document.createElement('button');
+    b.textContent = label;
+    b.style.cssText = 'font:700 20px "Courier New",monospace;border:2px solid #1E1B18;background:#2E2A26;color:#FFFDF4;box-shadow:3px 3px 0 #1E1B18;padding:0;';
+    if (code) {
+      b.addEventListener('pointerdown', function(e){ e.preventDefault(); window.dispatchEvent(new KeyboardEvent('keydown', {code: code})); });
+      b.addEventListener('pointerup', function(){ window.dispatchEvent(new KeyboardEvent('keyup', {code: code})); });
+      b.addEventListener('pointerleave', function(){ window.dispatchEvent(new KeyboardEvent('keyup', {code: code})); });
+      b.addEventListener('pointercancel', function(){ window.dispatchEvent(new KeyboardEvent('keyup', {code: code})); });
+    }
+    return b;
+  }
+  function empty(){ return document.createElement('span'); }
+  pad.appendChild(empty());
+  pad.appendChild(mk('^', 'KeyW'));
+  pad.appendChild(empty());
+  pad.appendChild(mk('<', 'KeyA'));
+  pad.appendChild(mk('o', null));
+  pad.appendChild(mk('>', 'KeyD'));
+  pad.appendChild(empty());
+  pad.appendChild(mk('v', 'KeyS'));
+  pad.appendChild(empty());
+  document.body.appendChild(pad);
+  var badge = document.createElement('div');
+  badge.textContent = 'TAP TO START - D-PAD TO MOVE';
+  badge.style.cssText = "position:fixed;right:12px;bottom:12px;background:#2E2A26;color:#FFFDF4;padding:8px 12px;font:700 13px 'Courier New',monospace;z-index:10;border:2px solid #1E1B18;";
+  document.body.appendChild(badge);
+})();
+
+</script>
+</body>
+</html>
